@@ -1,10 +1,8 @@
 """Generate the synthetic online store dataset described in docs/dataset_design.md.
 
-Current stage: clean `customers` and `orders` tables. Intentional defects (DQ-1
-to DQ-5) are injected in a later step, after the clean data is validated.
-
-Order items are generated in memory because `order_total` is the sum of an
-order's items. They are not written to a file yet.
+Current stage: clean `customers`, `orders`, and `order_items` tables. Intentional
+defects (DQ-1 to DQ-5) are injected in a later step, after the clean data is
+validated.
 
 Usage:
     python scripts/generate_data.py
@@ -43,6 +41,7 @@ ITEMS_PER_ORDER = {1: 750, 2: 1_250, 3: 1_250, 4: 1_000, 5: 500, 6: 250}
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CUSTOMERS_PATH = PROJECT_ROOT / "data" / "raw" / "customers.csv"
 ORDERS_PATH = PROJECT_ROOT / "data" / "raw" / "orders.csv"
+ORDER_ITEMS_PATH = PROJECT_ROOT / "data" / "raw" / "order_items.csv"
 
 CUSTOMER_FIELDS = [
     "customer_id",
@@ -68,6 +67,17 @@ ORDER_FIELDS = [
     "shipping_country_code",
     "order_total",
     "updated_at",
+]
+ORDER_ITEM_FIELDS = [
+    "order_item_id",
+    "order_id",
+    "line_number",
+    "sku",
+    "product_name",
+    "category",
+    "quantity",
+    "unit_price",
+    "line_total",
 ]
 ORDER_OPTIONAL_FIELDS = {"delivered_at"}
 ORDER_STATUSES = {"placed", "shipped", "delivered", "cancelled"}
@@ -346,7 +356,7 @@ def generate_products(rng):
                     "sku": f"SKU-{len(products) + 1:04d}",
                     "product_name": f"{style} {product_type}",
                     "category": category,
-                    "unit_price": Decimal(cents) / 100,
+                    "unit_price": Decimal(cents).scaleb(-2),  # keeps two decimals
                 })
     return products
 
@@ -386,7 +396,7 @@ def set_order_totals(orders, items):
     """Fill `order_total` with the sum of the order's items."""
     totals = sum_items_by_order(items)
     for order in orders:
-        order["order_total"] = totals[order["order_id"]].quantize(Decimal("0.01"))
+        order["order_total"] = totals[order["order_id"]]
 
 
 def find_missing_values(rows, fields):
@@ -487,6 +497,53 @@ def validate_orders(orders, customers, items):
         raise ValueError("orders validation failed: " + "; ".join(errors))
 
 
+def validate_order_items(items, orders):
+    """Raise ValueError if the clean order items break the design rules.
+
+    The match between item sums and `order_total` is checked in validate_orders.
+    """
+    errors = find_missing_values(items, ORDER_ITEM_FIELDS)
+    if errors:  # the checks below need complete rows
+        raise ValueError("order_items validation failed: " + "; ".join(errors))
+
+    duplicates = len(items) - len({row["order_item_id"] for row in items})
+    if duplicates:
+        errors.append(f"order_item_id: {duplicates} duplicate values")
+
+    order_ids = {row["order_id"] for row in orders}
+    line_numbers = {}
+    problems = Counter()
+    for row in items:
+        line_numbers.setdefault(row["order_id"], []).append(row["line_number"])
+        if row["order_id"] not in order_ids:
+            problems["order does not exist"] += 1
+        if not 1 <= row["quantity"] <= 5:
+            problems["quantity outside 1-5"] += 1
+        if row["unit_price"] <= 0:
+            problems["unit_price is not positive"] += 1
+        if row["line_total"] != row["quantity"] * row["unit_price"]:
+            problems["line_total differs from quantity * unit_price"] += 1
+    errors += [f"{problem}: {count} items" for problem, count in problems.items()]
+
+    empty_orders = len(order_ids - line_numbers.keys())
+    if empty_orders:
+        errors.append(f"{empty_orders} orders have no items")
+
+    misnumbered = sum(
+        sorted(numbers) != list(range(1, len(numbers) + 1))
+        for numbers in line_numbers.values()
+    )
+    if misnumbered:
+        errors.append(f"line_number: wrong sequence in {misnumbered} orders")
+
+    sizes = Counter(len(numbers) for numbers in line_numbers.values())
+    if sizes != ITEMS_PER_ORDER:
+        errors.append(f"unexpected items per order: {dict(sorted(sizes.items()))}")
+
+    if errors:
+        raise ValueError("order_items validation failed: " + "; ".join(errors))
+
+
 def write_csv(path, fieldnames, rows):
     """Write rows as UTF-8 CSV with the same line endings on every platform."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -506,11 +563,13 @@ def main():
 
     # Validate everything before writing, so invalid data never reaches the files.
     validate_customers(customers)
+    validate_order_items(items, orders)
     validate_orders(orders, customers, items)
 
     for path, fields, rows in [
         (CUSTOMERS_PATH, CUSTOMER_FIELDS, customers),
         (ORDERS_PATH, ORDER_FIELDS, orders),
+        (ORDER_ITEMS_PATH, ORDER_ITEM_FIELDS, items),
     ]:
         write_csv(path, fields, rows)
         print(f"Wrote {len(rows)} rows to {path.relative_to(PROJECT_ROOT)}")
