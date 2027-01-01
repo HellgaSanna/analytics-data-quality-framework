@@ -1,0 +1,22 @@
+name: Check data
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Generate data
+        run: python scripts/generate_data.py
+      - name: Check that committed CSV files are up to date
+        run: git diff --exit-code --stat -- data/raw
